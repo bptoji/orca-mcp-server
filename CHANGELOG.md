@@ -8,6 +8,10 @@
 
 ## [未リリース]
 
+## [1.1.0] - 2026-12-05
+
+Orca CLI 1.4.290 で確認。
+
 - poll の `turn_unobserved` が Copilot の worker も検出するようにした。Orca が止まった印を付けないので、入力欄に指示文(`[Paste #…]`)が
   残っているかで判定し、画面の警告文を `detail.agentNotice` に載せる
 - Orca 1.4.290 で止まった Codex の worker が `input_accepted` に戻っても `turn_unobserved` を出すようにした(空の入力欄で判定)
@@ -25,5 +29,6 @@
   `turn_unobserved` / `unknown`)
 - stdio と Streamable HTTP(stateless、Host / Origin / Bearer の検証付き)のトランスポート
 
-[未リリース]: https://github.com/bptoji/orca-mcp-server/compare/v1.0.0...HEAD
+[未リリース]: https://github.com/bptoji/orca-mcp-server/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/bptoji/orca-mcp-server/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/bptoji/orca-mcp-server/releases/tag/v1.0.0
