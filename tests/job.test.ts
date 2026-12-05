@@ -8,7 +8,10 @@ import {
   classifySubRunOwnership,
   classifyTurnUnobserved,
   collectDescendants,
+  composerHoldsPrompt,
   detectAuthFailure,
+  extractAgentNotice,
+  isHeldPromptCandidate,
   isTurnUnobservedWorker,
   looksLikeWorking,
   splitComposer,
@@ -1652,6 +1655,106 @@ describe("指示文が送信されない worker(turn_unobserved)と認証切れ(
     const { reasons } = await pollWith(worker, "API Error: Login expired · Please run /login");
     expect(reasons.map((reason) => reason["kind"])).toEqual(["agent_auth"]);
     expect((reasons[0]?.["detail"] as JsonObject)["turnUnobserved"]).toBe(false);
+  });
+
+  describe("Copilot(Orca が turn_start_unobserved を付けずに止まる)", () => {
+    // 2026-12-05 実測(Orca 1.4.290 / Copilot 1.0.121): 長い指示文で 4 体同時に起動して止まった 1 体の画面(枠の幅は縮めた)
+    const stuckCopilotScreen = [
+      "│ Click here or enter /model fusion to switch                │",
+      "│ ctrl+x → m switch for this session                         │",
+      "╰────────────────────────────────────────────────────────────╯",
+      " ! Managed account policy is still loading. Please wait a moment and try again.",
+      " ~\\orca\\orca-mcp [⎇ master*]                Run on: This computer",
+      "╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄",
+      "┃ [Paste #1 - 73 lines]",
+      "╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+      " Interactive · Manual Approval · @ files/sessions · # issues      Claude Sonnet 5.5",
+    ].join("\n");
+    // 同日実測: Enter の後に作業を終えて待機している画面(入力欄は空)
+    const idleCopilotScreen = [
+      "    Again: only reply OK and report worker_done.",
+      " OK",
+      " ● Report worker_done to coordinator · 10s",
+      " OK",
+      " ~\\orca\\orca-mcp [⎇ master*]",
+      "╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄",
+      "┃",
+      "╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+      " ← open sidebar · Interactive · Manual Approval · / commands · ? help",
+    ].join("\n");
+    /** 止まった Copilot の worker-list の実測の形(ready / input_accepted / activity: done / outcome: in_progress)。 */
+    const heldCopilotWorker = (overrides: { activity?: string } = {}) => ({
+      dispatchId: "disp_1",
+      taskId: "task_cmd",
+      workerState: "ready",
+      agentTerminalHandle: "term_copilot",
+      projection: {
+        provider: { id: "copilot", model: null },
+        stage: { worker: "ready", dispatch: "dispatched", detail: "input_accepted", activity: overrides.activity ?? "done" },
+        outcome: "in_progress",
+        liveness: { verdict: "live" },
+        attention: { categories: [], requiresAction: false },
+      },
+    });
+
+    it("入力欄に [Paste #…] が残った Copilot は submit_missing として Enter を促し、警告文を agentNotice に載せる", async () => {
+      const { view, reasons } = await pollWith(heldCopilotWorker(), stuckCopilotScreen);
+      expect(reasons.map((reason) => reason["kind"])).toEqual(["turn_unobserved"]);
+      expect(reasons[0]?.["detail"]).toMatchObject({
+        agent: "copilot",
+        terminalHandle: "term_copilot",
+        stage: "input_accepted",
+        suspectedCause: "submit_missing",
+        agentNotice: "Managed account policy is still loading. Please wait a moment and try again.",
+      });
+      expect(view["phase"]).toBe("blocked");
+      expect(view["attentionRequired"]).toBe(true);
+      expect(view["nextAction"]).toContain("Enter を 1 回押す");
+    });
+
+    it("入力欄が空の Copilot(ターンを終えて待機中)は turn_unobserved にしない", async () => {
+      const { reasons } = await pollWith(heldCopilotWorker(), idleCopilotScreen);
+      expect(reasons.map((reason) => reason["kind"])).not.toContain("turn_unobserved");
+    });
+
+    it("作業中(activity: working)の Copilot は候補にせず、出力も読まない", async () => {
+      const row = toWorkerRow(heldCopilotWorker({ activity: "working" }));
+      expect(isHeldPromptCandidate(row)).toBe(false);
+      expect(isHeldPromptCandidate(toWorkerRow(heldCopilotWorker()))).toBe(true);
+    });
+
+    const asAgent = (id: string) => ({
+      ...heldCopilotWorker(),
+      projection: { ...heldCopilotWorker().projection, provider: { id } },
+    });
+
+    it("入力欄の書式を確かめていないエージェント(Claude など)は入力欄を読む候補にしない", () => {
+      expect(isHeldPromptCandidate(toWorkerRow(asAgent("claude")))).toBe(false);
+    });
+
+    it("Orca が input_accepted に戻した Codex も、空の入力欄(placeholder 無し)なら submit_missing にする(1.4.290 実測)", async () => {
+      expect(isHeldPromptCandidate(toWorkerRow(asAgent("codex")))).toBe(true);
+      const { reasons } = await pollWith(asAgent("codex"), stuckCodexScreen);
+      expect(reasons.map((reason) => reason["kind"])).toEqual(["turn_unobserved"]);
+      expect(reasons[0]?.["detail"]).toMatchObject({ agent: "codex", stage: "input_accepted", suspectedCause: "submit_missing" });
+    });
+
+    it("input_accepted で待機中の Codex(placeholder あり)は turn_unobserved にしない", async () => {
+      const { reasons } = await pollWith(asAgent("codex"), idleCodexScreen);
+      expect(reasons.map((reason) => reason["kind"])).not.toContain("turn_unobserved");
+    });
+
+    it("splitComposer / extractAgentNotice / classifyTurnUnobserved は Copilot の枠を読む", () => {
+      expect(splitComposer(stuckCopilotScreen, "copilot").composer).toBe("[Paste #1 - 73 lines]");
+      expect(splitComposer(idleCopilotScreen, "copilot").composer).toBe("");
+      expect(splitComposer(stuckCopilotScreen, "copilot").body).toContain("policy is still loading");
+      expect(extractAgentNotice(stuckCopilotScreen, "copilot")).toMatch(/^Managed account policy/);
+      expect(extractAgentNotice(idleCopilotScreen, "copilot")).toBeNull();
+      expect(classifyTurnUnobserved(stuckCopilotScreen, "copilot")).toBe("submit_missing");
+      expect(classifyTurnUnobserved(idleCopilotScreen, "copilot")).toBe("unknown");
+      expect(composerHoldsPrompt(stuckCopilotScreen, "copilot")).toBe(true);
+      expect(composerHoldsPrompt(idleCopilotScreen, "copilot")).toBe(false);
+    });
   });
 
   describe("判定の部品", () => {

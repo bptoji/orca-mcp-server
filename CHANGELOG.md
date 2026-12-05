@@ -8,6 +8,10 @@
 
 ## [未リリース]
 
+- poll の `turn_unobserved` が Copilot の worker も検出するようにした。Orca が止まった印を付けないので、入力欄に指示文(`[Paste #…]`)が
+  残っているかで判定し、画面の警告文を `detail.agentNotice` に載せる
+- Orca 1.4.290 で止まった Codex の worker が `input_accepted` に戻っても `turn_unobserved` を出すようにした(空の入力欄で判定)
+
 ## [1.0.0] - 2026-11-23
 
 最初のリリース。Orca CLI 1.4.246 以上 / Node.js 20 以上が前提。
