@@ -395,6 +395,15 @@ docs/
   (pane で Enter を 1 回押す案内)/ それ以外 → `unknown`。phase は `blocked`、`attentionRequired: true`。**MCP から Enter は送らない**
   (`orca terminal send` の help は「ほかのエージェントの入力欄に打ち込まない」。承認プロンプトに Enter が届く事故も避ける)。
   Commander 自身が同じ状態で起動したときは `orca_delegate_task` の warnings に同じ案内を足す(`outcome_unknown` は従来どおり再委譲を促さない)。
+  **Copilot は Orca が印を付けずに止まる**(2026-12-05 実測、Orca 1.4.290 / Copilot 1.0.121。長い指示文で Copilot 3 体 + Codex 1 体を同時に起動して
+  Copilot 1 体・Codex 1 体が停止): receipt は `ready`、worker-list は `stage.detail: input_accepted` / `activity: done` / `outcome: in_progress`
+  のままで、Orca の escalation も来ない(Codex には 1.4.290 から coordinator へ escalation "Worker's brief may not have been submitted" が届く)。
+  画面は入力欄の枠(`╻▄▄` / `┃ …` / `╹▀▀`)に `[Paste #1 - 73 lines]`、その上に `! Managed account policy is still loading. …`。Enter で始まった。
+  なので `HELD_PROMPT_AGENTS`(copilot / codex)の `input_accepted` で作業していない worker も同じ読み取り枠で入力欄を読み、**指示文が残っているときだけ**
+  `turn_unobserved`(`submit_missing`、警告文は `detail.agentNotice`)にする。Copilot の空の入力欄は待機中なので出さない(Codex だけは空でも
+  submit_missing — 待機中は placeholder が出る)。**Codex を入れた理由**: 1.4.290 では止まった Codex の receipt が `turn_start_unobserved` でも、
+  約 25 秒後の worker-list は `ready` / `input_accepted` に戻る(同日実測。理由は未確認)ので、
+  `turn_start_unobserved` だけの判定では見落とす。
 - **`agent_auth` = 認証切れの推定**(エージェント共通)。出力末尾を読んだ worker(`turn_unobserved` の候補 + `agent_prompt` の候補)の
   最下部 8 行をエージェント別の文言表(`AGENT_AUTH_PATTERNS`。claude / dsh は実測、codex / copilot は推測)で照合する。
   作業中の画面にはかけない(ツール出力の 401 で誤検知する)。Codex は入力欄(最下部の `›`)を切り分け、残った指示文の中身は見ない。

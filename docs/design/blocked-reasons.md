@@ -155,6 +155,45 @@
 MCP から Enter は送らない(`orca terminal send` の help は「ほかのエージェントの入力欄に打ち込まない」。承認プロンプトに
 Enter が届く事故も避ける。`orca_send_message` はメール経路でこの入力欄には届かない)。
 
+#### Copilot(2026-12-05 実装、Orca が印を付けずに止まる)
+
+sax-player のコードレビュー(子 Run `run_23023b1a1d02`)で Copilot の子 worker も Enter 待ちで止まった。Orca の記録は Codex の worker
+(`ctx_a47a812995eb`)だけ `accepted` → `turn_unobserved` で、Copilot(`ctx_a731ed2977f9`)は `accepted` だけだった。
+Copilot は transcript を持たない(`worker-read` の archive は `archive_unavailable` / `provider_unsupported`)ので、終わった後に画面は読めない。
+
+再現(使い捨て Run `run_2f0b9225f9d4`、Orca 1.4.290 / Copilot 1.0.121 / Codex 0.166.0):
+
+| 試行 | 条件 | 結果 |
+| --- | --- | --- |
+| 1 | 短い指示文、Copilot ×3 を同時に起動 | 3 体とも `ready` で完了 |
+| 2 | 長い指示文(4.8k 字)、Copilot ×3 + Codex ×1 を同時に起動 | Copilot 1 体と Codex 1 体が止まった |
+
+- 止まった Copilot: receipt は **`ready` / `input_accepted`**(`dispatch_input` は `accepted` だけ)。worker-list は
+  `workerState: ready` / `stage.detail: input_accepted` / `activity: done` / `outcome: in_progress` / attention なし、worker-show の
+  `agentWait: null`。Orca は escalation も送らない(同じ試行の Codex には Orca 1.4.290 が coordinator へ escalation
+  "Worker's brief may not have been submitted"(`stopReason: start-unconfirmed`)を送った)。
+- 画面: 入力欄の上に `! Managed account policy is still loading. Please wait a moment and try again.`、入力欄の枠
+  (`╻▄▄…` / `┃ …` / `╹▀▀…`)に **`[Paste #1 - 73 lines]`** が残る。Copilot が起動直後の送信をポリシー読み込み中として断り、
+  指示文を入力欄に保持した。4 分以上進まず、Enter を 1 回送ると作業を始めて完了した。
+- 作業を終えて待機している Copilot は `┃` だけの空の入力欄。
+
+判定(上の Codex の判定に足したもの):
+
+1. **候補を足す**: agent が `copilot` / `codex`(`HELD_PROMPT_AGENTS`)で `stage.detail === "input_accepted"`、`activity !== "working"`、
+   終端でない、attention が立っていない worker。この値は待機中の worker と同じなので、これだけでは止まりと言えない。
+   Codex を入れたのは、同じ試行の 2 回目(検証)で止まった Codex の receipt が `outcome_unknown` / `turn_start_unobserved` だったのに、
+   約 25 秒後の worker-list が `workerState: ready` / `stage.detail: input_accepted` に戻っていたため(画面は空の入力欄のまま。
+   戻る理由は未確認)。`turn_start_unobserved` だけを見る判定は 1.4.290 で見落とす。
+2. 出力末尾を読む枠は Codex の候補と共通(最大 2 件、Orca の印がある worker が先)。
+3. **入力欄に指示文が残っているときだけ扱う**: 入力欄が preamble の書き出し / `[Paste #` / `[Pasted Content` で始まるとき。
+   Codex は空の入力欄も含める(待機中なら placeholder が出る)。
+   読めない・空のときは何も出さず、下の `agent_prompt` の判定に任せる(待機中を止まりと誤報しない)。
+4. 扱った後の判定は Codex と同じ順(作業中 → 認証 → 承認 → `turn_unobserved`)。`detail.stage` は `input_accepted`、
+   入力欄の上の `! …` 行を `detail.agentNotice` に載せる。
+5. 空の入力欄を `submit_missing` とみなすのは Codex だけ(Orca が `turn_start_unobserved` を付けた worker の実測)。
+
+Copilot が Commander のときは receipt が `ready` なので、委譲の時点では検出できない(poll で拾う)。
+
 #### 認証切れ(`agent_auth`、エージェント共通)
 
 認証切れは Codex に限らず、作業の途中でも起きる(途中ならターン開始は観測済みで `turn_unobserved` は付かない)ので独立の kind にする。

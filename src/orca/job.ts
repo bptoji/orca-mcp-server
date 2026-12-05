@@ -412,7 +412,7 @@ const BLOCKED_HINTS: Record<BlockedKind, string> = {
   agent_prompt:
     "エージェントが入力待ち(承認プロンプト、または Commander がターンを終えて待機中)。blockedReasons の detail.outputTail で内容を確認し、承認ならば pane で人間が答える(MCP からは解除できない)。待機中なら orca_send_message で指示するか、不要なら orca_cancel_task で止める",
   turn_unobserved:
-    "worker が指示文を受け付けたのに作業を始めていない(Orca: turn_start_unobserved。放置しても進まない — 2026-11-23 実測)。detail.suspectedCause が submit_missing なら、Orca で detail.terminalHandle の pane を開いて Enter を 1 回押す(Codex は指示文を画面に出さないまま入力欄に保持していることがあり、Enter で作業を始める — 実測)。承認プロンプトやエラーが出ていたら押さない。unknown なら pane を確認し、起動中なら待つ。MCP からは送らない(orca_send_message はメール経路で、この入力欄には届かない)",
+    "worker が指示文を受け付けたのに作業を始めていない(放置しても進まない — Codex 2026-11-23 / Copilot 2026-12-05 実測)。detail.suspectedCause が submit_missing なら、Orca で detail.terminalHandle の pane を開いて Enter を 1 回押す(エージェントが指示文を送信せず入力欄に保持していて、Enter で作業を始める — 実測。Codex は指示文を画面に出さないことがあり、Copilot は入力欄に [Paste #…] が残り、detail.agentNotice に起動中の警告が出ることがある)。承認プロンプトやエラーが出ていたら押さない。unknown なら pane を確認し、起動中なら待つ。MCP からは送らない(orca_send_message はメール経路で、この入力欄には届かない)",
   unknown:
     "blocked の理由が特定できない。orca_get_task_result と terminal の出力を確認する",
 };
@@ -495,6 +495,22 @@ async function probeAgentWaits(
  * 作業を始めた後も workerState / stage.detail は完了まで変わらず、activity だけが working になる。
  */
 export const TURN_START_UNOBSERVED = "turn_start_unobserved";
+/**
+ * worker-start が指示文を書き込み、エージェントが受け付けた段階(worker-list の `projection.stage.detail`)。
+ * 2026-12-05 実測(Orca 1.4.290 / Copilot 1.0.121): Copilot は起動直後の送信を
+ * "Managed account policy is still loading. Please wait a moment and try again." で断り、指示文を入力欄に
+ * `[Paste #1 - 73 lines]` のまま残して止まった(4 分以上進まず、Enter 1 回で作業を始めた)。このとき Orca は
+ * receipt を ready、stage を input_accepted のまま(`activity: done` / `outcome: in_progress` / attention 無し)にし、
+ * turn_start_unobserved も escalation も出さない。なので Orca の値だけでは止まりを見分けられず、入力欄を読んで確かめる。
+ */
+export const INPUT_ACCEPTED = "input_accepted";
+/**
+ * Orca が turn_start_unobserved を付けずに止まることがある(上の実測)エージェント。input_accepted のまま作業していない
+ * worker も入力欄を読み、指示文が残っているときだけ turn_unobserved にする(待機中の入力欄と区別できるものだけ)。
+ * Codex も入る(2026-12-05 実測、Orca 1.4.290): receipt は outcome_unknown / turn_start_unobserved だったのに、
+ * 約 25 秒後の worker-list は `workerState: ready` / `stage.detail: input_accepted` に戻っていた(画面は空の入力欄のまま止まっていた)。
+ */
+const HELD_PROMPT_AGENTS = new Set(["copilot", "codex"]);
 /** poll 1 回で turn_unobserved の候補の出力末尾を読む worker 数(agent_prompt の枠とは別。止まった worker にだけ使う)。 */
 const MAX_TURN_READS = 2;
 /** 認証エラーの文言を探す範囲(出力の最下部、入力欄の直前の行数)。 */
@@ -525,14 +541,28 @@ const COMMON_AUTH_PATTERNS: RegExp[] = [/401 Unauthorized/i, /authentication_err
 
 /** Codex の入力欄の行(`›` で始まる)。最下部のものが入力欄、それより上は会話の履歴。 */
 const CODEX_COMPOSER_LINE = /^\s*›(.*)$/;
+/**
+ * Copilot の入力欄の枠(2026-12-05 実測、Copilot 1.0.121)。上辺 `╻▄▄…`、各行 `┃ <text>`、下辺 `╹▀▀…` で、
+ * その下に状態行(`Interactive · Manual Approval · …`)が 1 行ある。待機中は `┃` だけの空行。
+ */
+const COPILOT_COMPOSER_TOP = /^\s*╻▄/;
+const COPILOT_COMPOSER_BOTTOM = /^\s*╹▀/;
+const COPILOT_COMPOSER_LINE = /^\s*┃ ?(.*)$/;
+/** Copilot が入力欄の上に出す警告(`! Managed account policy is still loading. …` — 実測)。 */
+const COPILOT_NOTICE_LINE = /^\s*!\s+(\S.*)$/;
 /** dispatch の指示文(preamble)の書き出し(実測。Orca が全 worker に同じ書き出しで送る)。 */
 const DISPATCH_PREAMBLE_HEAD = "You are working inside Orca";
+/** 入力欄に残った貼り付けの畳み表示(Codex: `[Pasted Content 8201 chars]` / Copilot: `[Paste #1 - 73 lines]`。どちらも実測)。 */
+const HELD_PASTE_PATTERN = /^\[Paste(d Content| #\d+)/;
 
 /**
- * 出力を「入力欄より上(出力)」と「入力欄」に分ける。今は Codex の画面だけ(書式を実機で確かめたもの)。
+ * 出力を「入力欄より上(出力)」と「入力欄」に分ける。Codex と Copilot の画面だけ(書式を実機で確かめたもの)。
  * 切り分けられないときは composer: null で、body は出力全体。
  */
 export function splitComposer(output: string, agent: string | null): { body: string; composer: string | null } {
+  if (agent === "copilot") {
+    return splitCopilotComposer(output);
+  }
   if (agent !== "codex") {
     return { body: output, composer: null };
   }
@@ -544,6 +574,55 @@ export function splitComposer(output: string, agent: string | null): { body: str
     }
   }
   return { body: output, composer: null };
+}
+
+function splitCopilotComposer(output: string): { body: string; composer: string | null } {
+  const lines = output.split(/\r?\n/);
+  for (let bottom = lines.length - 1; bottom >= 0; bottom -= 1) {
+    if (!COPILOT_COMPOSER_BOTTOM.test(lines[bottom] ?? "")) {
+      continue;
+    }
+    for (let top = bottom - 1; top >= 0; top -= 1) {
+      if (COPILOT_COMPOSER_TOP.test(lines[top] ?? "")) {
+        const inner = lines.slice(top + 1, bottom).map((line) => COPILOT_COMPOSER_LINE.exec(line)?.[1] ?? line);
+        return { body: lines.slice(0, top).join("\n"), composer: inner.join("\n").trim() };
+      }
+    }
+    break;
+  }
+  return { body: output, composer: null };
+}
+
+/** 入力欄の直上にあるエージェントの警告(今は Copilot の `! …` 行だけ)。無ければ null。 */
+export function extractAgentNotice(output: string, agent: string | null): string | null {
+  if (agent !== "copilot") {
+    return null;
+  }
+  const { body } = splitComposer(output, agent);
+  const lines = body.split(/\r?\n/).slice(-AUTH_SCAN_LINES);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const match = COPILOT_NOTICE_LINE.exec(lines[index] ?? "");
+    if (match !== null) {
+      return (match[1] ?? "").trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * 入力欄に dispatch の指示文(または貼り付けの畳み表示)が送信されずに残っているか。
+ * Codex は空の入力欄も含める: 待機中は placeholder("Ask Codex to do anything")が出るので、空は指示文を
+ * 表示しないまま保持している状態(2026-11-23 / 12-05 実測)。Copilot の空の入力欄は待機中なので含めない。
+ */
+export function composerHoldsPrompt(output: string, agent: string | null): boolean {
+  const { composer } = splitComposer(output, agent);
+  if (composer === null) {
+    return false;
+  }
+  if (composer === "" && agent === "codex") {
+    return true;
+  }
+  return composer.startsWith(DISPATCH_PREAMBLE_HEAD) || HELD_PASTE_PATTERN.test(composer);
 }
 
 /** 最下部にターン実行中の表示があるか(activity が古いだけで動いている worker を除くため)。 */
@@ -584,16 +663,31 @@ export function classifyTurnUnobserved(output: string | null, agent: string | nu
   if (composer === null) {
     return "unknown";
   }
-  if (composer === "" || composer.startsWith(DISPATCH_PREAMBLE_HEAD) || composer.startsWith("[Pasted Content")) {
-    return "submit_missing";
-  }
-  return "unknown";
+  // 空の入力欄を submit_missing とみなすのは Codex だけ(composerHoldsPrompt)。Copilot の空の入力欄は待機中で、
+  // 指示文が残っていれば枠内に見える。
+  return composerHoldsPrompt(output, agent) ? "submit_missing" : "unknown";
 }
 
 /** worker 行(toWorkerRow)が「指示文は書き込まれたがターンが始まっていない」状態か。 */
 export function isTurnUnobservedWorker(worker: JsonObject): boolean {
   return (
     worker["stageDetail"] === TURN_START_UNOBSERVED &&
+    worker["activity"] !== "working" &&
+    worker["status"] !== "completed" &&
+    worker["status"] !== "failed" &&
+    worker["liveness"] !== "exited"
+  );
+}
+
+/**
+ * Orca が turn_start_unobserved を付けないまま止まり得る worker か(HELD_PROMPT_AGENTS の input_accepted で作業していないもの)。
+ * これだけでは止まっているとは言えない(ターンを終えて待機中も同じ値)。入力欄に指示文が残っているかで確かめる。
+ */
+export function isHeldPromptCandidate(worker: JsonObject): boolean {
+  return (
+    typeof worker["agent"] === "string" &&
+    HELD_PROMPT_AGENTS.has(worker["agent"]) &&
+    worker["stageDetail"] === INPUT_ACCEPTED &&
     worker["activity"] !== "working" &&
     worker["status"] !== "completed" &&
     worker["status"] !== "failed" &&
@@ -959,36 +1053,50 @@ export async function collectBlockedReasons(
   );
   // 指示文を受け付けたのにターンが始まっていない worker(turn_start_unobserved)。worker-list の値だけで候補が決まり、
   // 原因の推定にだけ出力末尾を読む(専用の枠)。attention が立っている worker は下の agent_prompt に任せる。
+  // Copilot は turn_start_unobserved を付けられずに止まる(input_accepted のまま)ので、その候補は入力欄に指示文が
+  // 残っていると確かめられたときだけ扱う(読めない・空なら下の agent_prompt に任せる)。読む枠は共通(Orca の印がある方が先)。
   const turnHandled = new Set<string>();
   let turnReads = 0;
-  for (const worker of live.filter((row) => isTurnUnobservedWorker(row) && row["requiresAttention"] !== true)) {
+  const notFlagged = live.filter((row) => row["requiresAttention"] !== true);
+  const turnCandidates = [
+    ...notFlagged.filter(isTurnUnobservedWorker).map((worker) => ({ worker, held: false })),
+    ...notFlagged.filter(isHeldPromptCandidate).map((worker) => ({ worker, held: true })),
+  ];
+  for (const { worker, held } of turnCandidates) {
     const dispatchId = typeof worker["dispatchId"] === "string" ? (worker["dispatchId"] as string) : undefined;
     const agent = typeof worker["agent"] === "string" ? (worker["agent"] as string) : null;
     let output: string | null = null;
-    if (dispatchId !== undefined) {
-      turnHandled.add(dispatchId);
-      if (turnReads < MAX_TURN_READS) {
-        turnReads += 1;
-        try {
-          output = extractOutputText(unwrapResult(await readAttentionOutput(client, dispatchId))).text;
-        } catch (error) {
+    if (dispatchId !== undefined && turnReads < MAX_TURN_READS) {
+      turnReads += 1;
+      try {
+        output = extractOutputText(unwrapResult(await readAttentionOutput(client, dispatchId))).text;
+      } catch (error) {
+        if (!held) {
           warnings.push(`worker ${dispatchId} の出力取得に失敗(turn_unobserved の原因推定): ${failureLine(error)}`);
         }
       }
+    }
+    if (held && (output === null || !composerHoldsPrompt(output, agent))) {
+      continue;
+    }
+    if (dispatchId !== undefined) {
+      turnHandled.add(dispatchId);
     }
     // activity は hooks 由来で遅れることがある。画面が作業中なら動いている(何も出さない)。
     if (output !== null && looksLikeWorking(output)) {
       continue;
     }
+    const notice = output === null ? null : extractAgentNotice(output, agent);
     const base: JsonObject = {
       dispatchId: dispatchId ?? null,
       agent,
       terminalHandle: worker["terminalHandle"] ?? null,
-      stage: TURN_START_UNOBSERVED,
+      stage: worker["stageDetail"] ?? null,
       activity: worker["activity"] ?? null,
       observedAt: worker["observedAt"] ?? null,
       outputTail: output === null ? null : tailText(output),
       outputHash: output === null ? null : outputHashOf(output),
+      ...(notice !== null ? { agentNotice: notice } : {}),
     };
     const auth = output === null ? null : detectAuthFailure(output, agent);
     if (auth !== null) {
